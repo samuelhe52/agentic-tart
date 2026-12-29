@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Local stdio endpoint. Catalog queries work while the VM is powered off."""
+import argparse
+import json
+from pathlib import Path
+import queue
+import sys
+import threading
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+from bridge import Broker
+
+tools = json.loads((ROOT / "tools.json").read_text())
+requests = queue.Queue()
+answers = queue.Queue()
+output_lock = threading.Lock()
+
+
+def emit(**fields):
+    with output_lock:
+        print(json.dumps({"jsonrpc": "2.0", **fields}, ensure_ascii=False), flush=True)
+
+
+def receive():
+    try:
+        for line in sys.stdin:
+            msg = json.loads(line)
+            if msg.get("method") == "ping":
+                emit(id=msg["id"], result={})
+            elif "method" not in msg:
+                answers.put(msg)
+            elif "id" in msg:
+                requests.put(msg)
+            elif msg.get("method") == "notifications/cancelled":
+                answers.put({"cancelled": msg.get("params", {}).get("requestId")})
+    finally:
+        requests.put(None)
+        answers.put(None)
+
+
+def approve(request, call_id, vm):
+    key = "tart-cua-" + uuid.uuid4().hex
+    params = {k: v for k, v in request.items() if k not in {"serverName", "threadId", "environmentId", "turnId"}}
+    params["message"] = f"{vm} guest: " + params["message"]
+    emit(id=key, method="elicitation/create", params=params)
+    while True:
+        try:
+            response = answers.get(timeout=75)
+        except queue.Empty:
+            break
+        if response is None or response.get("cancelled") == call_id:
+            break
+        if response.get("id") == key:
+            answer = response.get("result", {})
+            if answer.get("action") in ("accept", "decline", "cancel"):
+                return answer
+            break
+    return {"action": "cancel"}
+
+
+def serve(vm):
+    broker = None
+    try:
+        for msg in iter(requests.get, None):
+            method, params, ident = msg["method"], msg.get("params", {}), msg["id"]
+            if method == "initialize":
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "tart-cua", "version": "1.0.0"}}
+            elif method == "tools/list":
+                result = {"tools": tools}
+            elif method == "tools/call" and params.get("name") in {"js", "js_reset", "turn_ended"}:
+                if broker and broker.proc.poll() is not None:
+                    broker.close()
+                    broker = None
+                if broker is None and params["name"] != "js":
+                    emit(id=ident, result={"content": []})
+                    continue
+                try:
+                    if broker is None:
+                        broker = Broker(vm)
+                    result = broker.tool(params, lambda req: approve(req, ident, vm))
+                except (ValueError, KeyError, OSError, RuntimeError, TimeoutError) as exc:
+                    if broker:
+                        broker.close()
+                        broker = None
+                    result = {"isError": True, "content": [{"type": "text", "text":
+                        f"Could not connect to {vm} ({exc}). Check that the VM is running and logged in. "
+                        "If guest CUA is missing, offer to set it up using the tart skill. No action was retried."}]}
+            else:
+                emit(id=ident, error={"code": -32601, "message": "Unknown method or tool"})
+                continue
+            emit(id=ident, result=result)
+    finally:
+        if broker:
+            broker.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("vm", help="Tart VM name")
+    vm = parser.parse_args().vm
+    for tool in tools:
+        tool["description"] = tool["description"].replace("{vm}", vm)
+    threading.Thread(target=receive, daemon=True).start()
+    serve(vm)
