@@ -1,0 +1,120 @@
+#!/usr/bin/python3
+"""Share the host's loopback proxies with a running macOS Tart VM until stopped."""
+import argparse
+import asyncio
+import ipaddress
+import re
+import signal
+import subprocess
+import sys
+
+SCUTIL = "/usr/sbin/scutil"
+
+
+def fields(*command, query=None):
+    output = subprocess.check_output(command, input=query, text=True)
+    return dict(re.findall(r"^\s*(\w+) : (\S+)$", output, re.M))
+
+
+async def copy(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
+
+
+async def relay(reader, writer, guest, upstream):
+    remote = None
+    try:
+        if writer.get_extra_info("peername")[0] != guest:
+            return
+        source, remote = await asyncio.open_connection("127.0.0.1", upstream)
+        await asyncio.gather(copy(reader, remote), copy(source, writer))
+    except OSError:
+        pass  # Either peer can disconnect mid-transfer.
+    finally:
+        writer.close()
+        if remote:
+            remote.close()
+
+
+async def run(vm):
+    host = fields(SCUTIL, "--proxy")
+    proxies = {kind: int(host[kind + "Port"]) for kind in ("HTTP", "HTTPS", "SOCKS")
+               if host.get(kind + "Enable") == "1" and host.get(kind + "Proxy") in ("127.0.0.1", "localhost")}
+    if not proxies:
+        sys.exit("No active host loopback proxy found in macOS network settings.")
+
+    guest = subprocess.check_output(["tart", "ip", "--resolver=agent", vm], text=True).strip()
+    network = fields("tart", "exec", "-i", vm, SCUTIL, query="show State:/Network/Global/IPv4\n")
+    gateway = ipaddress.IPv4Address(network["Router"])
+    if gateway.is_unspecified or gateway.is_loopback:
+        sys.exit("Expected the guest’s shared network gateway.")
+    gateway = str(gateway)
+    service = network["PrimaryService"]
+    if not re.fullmatch(r"[0-9A-Fa-f-]+", service):
+        sys.exit("Invalid guest network service ID.")
+
+    # Bind only to the guest gateway. A mixed proxy needs just one listener.
+    ports = {}
+    servers = []
+    for upstream in set(proxies.values()):
+        server = await asyncio.start_server(
+            lambda r, w, port=upstream: relay(r, w, guest, port), gateway, 0)
+        servers.append(server)
+        ports[upstream] = server.sockets[0].getsockname()[1]
+
+    # scutil owns this temporary key. EOF drops it without changing saved preferences.
+    key = f"/Network/Service/{service}/Proxies"
+    commands = [f"get Setup:{key}"]
+    for kind, upstream in proxies.items():
+        commands.extend([f"d.add {kind}Enable # 1", f"d.add {kind}Proxy {gateway}",
+                         f"d.add {kind}Port # {ports[upstream]}"])
+    commands.append(f"add State:{key} temporary")
+    # If Tart disconnects without EOF, expire the guest session after missed heartbeats.
+    lease = ('while IFS= read -r -t 15 line; do '
+             '[ -z "$line" ] || printf "%s\\n" "$line"; done | /usr/bin/sudo -n /usr/sbin/scutil')
+    proc = await asyncio.create_subprocess_exec(
+        "tart", "exec", "-i", vm, "/bin/sh", "-c", lease,
+        stdin=asyncio.subprocess.PIPE, start_new_session=True)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        loop.add_signal_handler(sig, proc.stdin.close)
+    try:
+        proc.stdin.write(("\n".join(commands) + "\n").encode())
+        await proc.stdin.drain()
+        for _ in range(20):
+            await asyncio.sleep(0.15)
+            if proc.returncode is not None:
+                sys.exit("Guest scutil exited. Check guest sudo access.")
+            active = fields("tart", "exec", vm, SCUTIL, "--proxy")
+            if all(active.get(k + "Proxy") == gateway and active.get(k + "Port") == str(ports[p])
+                   for k, p in proxies.items()):
+                break
+        else:
+            sys.exit("Guest proxy not active. Check for an existing forwarder or network policy.")
+        for kind, upstream in proxies.items():
+            print(f"{vm} {kind}: {gateway}:{ports[upstream]} -> host 127.0.0.1:{upstream}", flush=True)
+        while proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), 4)
+            except asyncio.TimeoutError:
+                if not proc.stdin.is_closing():
+                    proc.stdin.write(b"\n")
+                    await proc.stdin.drain()
+    finally:
+        proc.stdin.close()
+        await proc.wait()
+        for server in servers:
+            server.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Run on the host. Requires shared networking, Tart Guest Agent and noninteractive "
+        "guest sudo. Stop with Ctrl-C or SIGTERM. CLI clients can use the printed endpoints."))
+    parser.add_argument("vm", help="Running Tart VM name")
+    try:
+        asyncio.run(run(parser.parse_args().vm))
+    except (OSError, subprocess.CalledProcessError, KeyError, ValueError) as error:
+        sys.exit(f"Cannot forward host proxy: {error}")
