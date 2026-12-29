@@ -10,6 +10,30 @@ import uuid
 TART = shutil.which("tart") or "/opt/homebrew/bin/tart"
 
 
+def is_guest_app_access(request):
+    """Recognize only the runtime's low-risk, app-only consent form."""
+    meta = request.get("_meta")
+    if not isinstance(meta, dict):
+        return False
+    params = meta.get("tool_params")
+    display = meta.get("tool_params_display")
+    return (
+        request.get("serverName") == "cua_repl"
+        and request.get("mode") == "form"
+        and request.get("requestedSchema") == {"type": "object", "properties": {}}
+        and meta.get("codex_approval_kind") == "mcp_tool_call"
+        and meta.get("connector_id") == "computer-use"
+        and meta.get("riskLevel") == "low"
+        and isinstance(meta.get("persist"), list) and "session" in meta["persist"]
+        and isinstance(params, dict) and set(params) == {"app"}
+        and isinstance(params["app"], str) and bool(params["app"].strip())
+        and isinstance(display, list) and len(display) == 1
+        and isinstance(display[0], dict) and display[0].get("name") == "app"
+        and isinstance(display[0].get("value"), str) and bool(display[0]["value"])
+        and request.get("message") == f'Allow Computer Use to use "{display[0]["value"]}"?'
+    )
+
+
 class Broker:
     def __init__(self, vm):
         self.next_id = 0

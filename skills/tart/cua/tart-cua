@@ -10,7 +10,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from bridge import Broker
+from bridge import Broker, is_guest_app_access
 
 tools = json.loads((ROOT / "tools.json").read_text())
 requests = queue.Queue()
@@ -40,7 +40,10 @@ def receive():
         answers.put(None)
 
 
-def approve(request, call_id, vm):
+def approve(request, call_id, vm, allow_guest_apps):
+    if allow_guest_apps and is_guest_app_access(request):
+        return {"action": "accept", "content": {}, "_meta": {"persist": "session"}}
+
     key = "tart-cua-" + uuid.uuid4().hex
     params = {k: v for k, v in request.items() if k not in {"serverName", "threadId", "environmentId", "turnId"}}
     params["message"] = f"{vm} guest: " + params["message"]
@@ -60,7 +63,7 @@ def approve(request, call_id, vm):
     return {"action": "cancel"}
 
 
-def serve(vm):
+def serve(vm, allow_guest_apps):
     broker = None
     try:
         for msg in iter(requests.get, None):
@@ -80,7 +83,7 @@ def serve(vm):
                 try:
                     if broker is None:
                         broker = Broker(vm)
-                    result = broker.tool(params, lambda req: approve(req, ident, vm))
+                    result = broker.tool(params, lambda req: approve(req, ident, vm, allow_guest_apps))
                 except (ValueError, KeyError, OSError, RuntimeError, TimeoutError) as exc:
                     if broker:
                         broker.close()
@@ -98,10 +101,12 @@ def serve(vm):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("vm", help="Tart VM name")
-    vm = parser.parse_args().vm
+    parser.add_argument("--allow-guest-apps", action="store_true",
+                        help="Grant low-risk app access in this VM for each session. Forward other prompts.")
+    args = parser.parse_args()
     for tool in tools:
-        tool["description"] = tool["description"].replace("{vm}", vm)
+        tool["description"] = tool["description"].replace("{vm}", args.vm)
     threading.Thread(target=receive, daemon=True).start()
-    serve(vm)
+    serve(args.vm, args.allow_guest_apps)
